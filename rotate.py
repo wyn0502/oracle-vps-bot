@@ -2,6 +2,9 @@
 python -u rotate.py --check   validates inputs only
 python -u rotate.py           runs until the first accepted launch
 ALLOW_PAID_4_24=true enables a potentially billable profile.
+CAPACITY_REPORT_ENABLED=false restores direct launches. Every fourth negative
+report per AD/profile is verified by a direct attempt. --capacity-only checks
+each enabled profile once per AD without launching, then exits.
 Use one replica. Stop the service after success. No billing checks are implied.
 """
 import argparse
@@ -67,6 +70,28 @@ def telegram(cfg, message):
     return False
 
 
+def capacity_status(compute, cfg, ad):
+    """One profile per report, using the same regional client and AD as launch."""
+    models = oci.core.models
+    shape = models.CreateCapacityReportShapeAvailabilityDetails(
+        instance_shape=cfg.shape,
+        instance_shape_config=models.CapacityReportInstanceShapeConfig(
+            ocpus=cfg.ocpus, memory_in_gbs=cfg.memory_in_gbs
+        ),
+    )
+    request = models.CreateComputeCapacityReportDetails(
+        compartment_id=cfg.compartment_id, availability_domain=ad,
+        shape_availabilities=[shape],
+    )
+    report = compute.create_compute_capacity_report(
+        request, retry_strategy=oci.retry.NoneRetryStrategy()
+    ).data
+    rows = report.shape_availabilities or []
+    if len(rows) != 1 or rows[0].instance_shape != cfg.shape:
+        return "UNKNOWN"
+    return rows[0].availability_status or "UNKNOWN"
+
+
 def run(cfg, compute, network, ads, paid, sleep=time.sleep):
     """Count actual launch calls in this worker session, across all profiles."""
     small, large = (2, 12), (4, 24)
@@ -77,6 +102,12 @@ def run(cfg, compute, network, ads, paid, sleep=time.sleep):
     interval_text = os.getenv("TELEGRAM_CAPACITY_INTERVAL_SECONDS", "1800").strip()
     interval = int(interval_text) if interval_text.isdecimal() and len(interval_text) <= 8 else 1800
     last_alert = {}
+    reports = os.getenv("CAPACITY_REPORT_ENABLED", "true").strip().lower() == "true"
+    misses = {}
+    pending = False
+    checks = 0
+    next_report = 0
+    log.info("Capacity Report: %s", reports)
 
     while True:
         active = replace(cfg, ocpus=size[0], memory_in_gbs=size[1])
@@ -92,17 +123,53 @@ def run(cfg, compute, network, ads, paid, sleep=time.sleep):
                 telegram(cfg, msg)
                 return
 
+            # Never switch profile while a previous launch may have succeeded.
+            if reports and not pending and time.monotonic() >= next_report:
+                checks += 1
+                name = f"Capacity #{checks} • {ad} • {size[0]} OCPU / {size[1]} GB RAM"
+                status = "UNKNOWN"
+                try:
+                    status = capacity_status(compute, active, ad)
+                except Exception as error:
+                    http = getattr(error, "status", None)
+                    next_report = time.monotonic() + 900
+                    log.warning("%s • %s (%s). Tạm bỏ qua báo cáo 15 phút.",
+                                name, type(error).__name__, http)
+                    if http == 429:
+                        sleep(pause + 60)
+                        continue
+                log.info("%s • %s", name, status)
+                key = (ad, size)
+                if status == "OUT_OF_HOST_CAPACITY":
+                    misses[key] = misses.get(key, 0) + 1
+                    if misses[key] < 4:
+                        now = time.monotonic()
+                        if size not in last_alert or now - last_alert[size] >= interval:
+                            if telegram(cfg, f"{name} • Hết chỗ theo báo cáo. Chờ {pause} giây."):
+                                last_alert[size] = now
+                        if paid and size == small:
+                            size = large
+                        else:
+                            size = small
+                            index = (index + 1) % len(ads)
+                        sleep(pause)
+                        continue
+                    log.info("Kiểm tra lại bằng yêu cầu tạo máy trực tiếp.")
+                misses[key] = 0
+
             details = bot.build_launch_details(active, ad)
             attempt += 1
             label = (f"Lần thử #{attempt} • {cfg.display_name} • {ad} • "
                      f"{size[0]} OCPU / {size[1]} GB RAM / {cfg.boot_volume_size_in_gbs} GB ổ đĩa")
             log.info("%s • Đang gửi yêu cầu.", label)
+            pending = True
             instance = compute.launch_instance(
                 details, opc_retry_token=token, retry_strategy=oci.retry.NoneRetryStrategy()
             ).data
         except oci.exceptions.ServiceError as exc:
             code = (exc.code or "").lower()
             if code in ("limitexceeded", "quotaexceeded") and size == large:
+                pending = False
                 paid = False
                 size = small
                 token = uuid.uuid4().hex
@@ -115,6 +182,7 @@ def run(cfg, compute, network, ads, paid, sleep=time.sleep):
                     pause += 60
                 log.warning("%s • Oracle giới hạn tốc độ (%s). Chờ %s giây.", label, exc.status, pause)
             elif exc.status >= 500 and "capacity" in (exc.message or "").lower():
+                pending = False
                 previous = size
                 if paid and size == small:
                     size = large
@@ -155,7 +223,7 @@ def run(cfg, compute, network, ads, paid, sleep=time.sleep):
         sleep(pause)
 
 
-def main(check):
+def main(check, capacity_only=False):
     cfg = bot.load_config()
     if cfg.shape != "VM.Standard.A1.Flex" or (cfg.ocpus, cfg.memory_in_gbs) != (2, 12):
         raise ValueError("Đặt SHAPE=VM.Standard.A1.Flex, OCPUS=2 và MEMORY_IN_GBS=12.")
@@ -187,6 +255,12 @@ def main(check):
     if image.lifecycle_state != "AVAILABLE" or "aarch64" not in image.display_name.lower():
         raise ValueError("Chọn ảnh Ubuntu aarch64 ở trạng thái AVAILABLE.")
     log.info("Vùng %s | Subnet %s | Image %s", auth["region"], subnet.display_name, image.display_name)
+    if capacity_only:
+        for ad in ads:
+            for cpu, ram in ([(2, 12), (4, 24)] if paid else [(2, 12)]):
+                status = capacity_status(compute, replace(cfg, ocpus=cpu, memory_in_gbs=ram), ad)
+                log.info("Capacity • %s • %s OCPU / %s GB RAM • %s", ad, cpu, ram, status)
+        return
     if check:
         bot.run_check(auth, identity, compute, network, cfg)
         return
@@ -199,7 +273,14 @@ def cli():
     configure_logging()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--capacity-only", action="store_true")
     args = parser.parse_args()
+    if args.capacity_only:
+        try:
+            return main(False, capacity_only=True)
+        except Exception as exc:
+            log.error("Capacity Report: %s HTTP %s", type(exc).__name__, getattr(exc, "status", None))
+            raise SystemExit(1) from None
     try:
         main(args.check)
     except oci.exceptions.ServiceError as exc:
