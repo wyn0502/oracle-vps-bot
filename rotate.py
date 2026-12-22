@@ -1,10 +1,10 @@
 """Northflank worker for wyn0502/oracle-vps-bot. Put beside bot.py.
 python -u rotate.py --check   validates inputs only
 python -u rotate.py           runs until the first accepted launch
-ALLOW_PAID_4_24=true enables a potentially billable profile.
+ALLOW_PAID_4_24=true is required for launches. Only 4/24 is used, even with legacy ENV.
 CAPACITY_REPORT_ENABLED=false restores direct launches. Every fourth negative
 report per AD/profile is verified by a direct attempt. --capacity-only checks
-each enabled profile once per AD without launching, then exits.
+4/24 once per AD without launching, then exits.
 Use one replica. Stop the service after success. No billing checks are implied.
 """
 import argparse
@@ -92,10 +92,9 @@ def capacity_status(compute, cfg, ad):
     return rows[0].availability_status or "UNKNOWN"
 
 
-def run(cfg, compute, network, ads, paid, sleep=time.sleep):
-    """Count actual launch calls in this worker session, across all profiles."""
-    small, large = (2, 12), (4, 24)
-    size = small
+def run(cfg, compute, network, ads, sleep=time.sleep):
+    """Launch only A1 4/24, including retries and direct probes."""
+    size = (4, 24)
     index = 0
     attempt = 0
     token = uuid.uuid4().hex
@@ -147,11 +146,7 @@ def run(cfg, compute, network, ads, paid, sleep=time.sleep):
                         if size not in last_alert or now - last_alert[size] >= interval:
                             if telegram(cfg, f"{name} • Hết chỗ theo báo cáo. Chờ {pause} giây."):
                                 last_alert[size] = now
-                        if paid and size == small:
-                            size = large
-                        else:
-                            size = small
-                            index = (index + 1) % len(ads)
+                        index = (index + 1) % len(ads)
                         sleep(pause)
                         continue
                     log.info("Kiểm tra lại bằng yêu cầu tạo máy trực tiếp.")
@@ -168,27 +163,19 @@ def run(cfg, compute, network, ads, paid, sleep=time.sleep):
             ).data
         except oci.exceptions.ServiceError as exc:
             code = (exc.code or "").lower()
-            if code in ("limitexceeded", "quotaexceeded") and size == large:
-                pending = False
-                paid = False
-                size = small
-                token = uuid.uuid4().hex
-                msg = (f"{label}\nOracle từ chối hạn mức 4/24. "
-                       f"Chỉ thử 2/12 đến khi khởi động lại. Chờ {pause} giây.")
-                log.warning(msg.replace("\n", " • "))
+            if code in ("limitexceeded", "quotaexceeded"):
+                msg = f"{label}\nOracle từ chối hạn mức 4/24. Bot đã dừng."
+                log.error(msg)
                 telegram(cfg, msg)
-            elif exc.status == 429 or code == "toomanyrequests":
+                return
+            if exc.status == 429 or code == "toomanyrequests":
                 if exc.status == 429:
                     pause += 60
                 log.warning("%s • Oracle giới hạn tốc độ (%s). Chờ %s giây.", label, exc.status, pause)
             elif exc.status >= 500 and "capacity" in (exc.message or "").lower():
                 pending = False
                 previous = size
-                if paid and size == small:
-                    size = large
-                else:
-                    size = small
-                    index = (index + 1) % len(ads)
+                index = (index + 1) % len(ads)
                 token = uuid.uuid4().hex
                 result = (f"Hết chỗ. Chờ {pause} giây rồi thử "
                           f"{size[0]} OCPU / {size[1]} GB RAM.")
@@ -225,8 +212,9 @@ def run(cfg, compute, network, ads, paid, sleep=time.sleep):
 
 def main(check, capacity_only=False):
     cfg = bot.load_config()
-    if cfg.shape != "VM.Standard.A1.Flex" or (cfg.ocpus, cfg.memory_in_gbs) != (2, 12):
-        raise ValueError("Đặt SHAPE=VM.Standard.A1.Flex, OCPUS=2 và MEMORY_IN_GBS=12.")
+    if cfg.shape != "VM.Standard.A1.Flex":
+        raise ValueError("Đặt SHAPE=VM.Standard.A1.Flex.")
+    cfg = replace(cfg, ocpus=4, memory_in_gbs=24)
     if not 50 <= cfg.boot_volume_size_in_gbs <= 200:
         raise ValueError("Đặt ổ đĩa trong khoảng 50–200 GB và kiểm tra dung lượng còn miễn phí.")
     if not cfg.ssh_public_key.startswith(("ssh-rsa ", "ssh-ed25519 ")) or "\n" in cfg.ssh_public_key:
@@ -234,10 +222,9 @@ def main(check, capacity_only=False):
     if not cfg.display_name:
         raise ValueError("Thiếu DISPLAY_NAME.")
     paid = os.getenv("ALLOW_PAID_4_24", "false").strip().lower() == "true"
-    if paid:
-        log.warning("Đã bật luân phiên 2/12 và 4/24. Máy 4/24 có thể phát sinh phí.")
-    else:
-        log.info("Chỉ thử 2 OCPU / 12 GB RAM.")
+    if not paid and not (check or capacity_only):
+        raise ValueError("Chỉ hỗ trợ 4/24. Đặt ALLOW_PAID_4_24=true để cho phép tạo máy.")
+    log.warning("Chỉ dùng 4 OCPU / 24 GB RAM. Có thể phát sinh phí nếu vượt hạn mức.")
     auth = oci.config.from_file(cfg.oci_config_file, cfg.oci_profile)
     oci.config.validate_config(auth)
     identity = oci.identity.IdentityClient(auth)
@@ -257,16 +244,15 @@ def main(check, capacity_only=False):
     log.info("Vùng %s | Subnet %s | Image %s", auth["region"], subnet.display_name, image.display_name)
     if capacity_only:
         for ad in ads:
-            for cpu, ram in ([(2, 12), (4, 24)] if paid else [(2, 12)]):
-                status = capacity_status(compute, replace(cfg, ocpus=cpu, memory_in_gbs=ram), ad)
-                log.info("Capacity • %s • %s OCPU / %s GB RAM • %s", ad, cpu, ram, status)
+            status = capacity_status(compute, cfg, ad)
+            log.info("Capacity • %s • 4 OCPU / 24 GB RAM • %s", ad, status)
         return
     if check:
         bot.run_check(auth, identity, compute, network, cfg)
         return
-    mode = "luân phiên 2/12 và 4/24" if paid else "chỉ thử 2/12"
+    mode = "chỉ thử 4 OCPU / 24 GB RAM"
     telegram(cfg, f"{cfg.display_name} • Bot đã kết nối OCI tại {auth['region']}, {mode}.")
-    run(cfg, compute, network, ads, paid)
+    run(cfg, compute, network, ads)
 
 
 def cli():
